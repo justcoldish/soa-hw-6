@@ -1,0 +1,11 @@
+groups:
+  - name: warehouse
+    rules:
+      - alert: ConsumerLagHigh
+        expr: sum(consumer_lag) > 10
+        for: 15s
+        annotations: {summary: "consumer отстает на {{ $value }} событий"}
+      - alert: ConsumerDown
+        expr: up{job="consumer"} == 0
+        for: 15s
+        annotations: {summary: "consumer не отдает /metrics"}

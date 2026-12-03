@@ -1,0 +1,126 @@
+x-cassandra: &cassandra
+  image: cassandra:5.0.9
+  healthcheck: {test: cqlsh -e 'SELECT now() FROM system.local' > /dev/null, interval: 5s, timeout: 10s, retries: 60, start_period: 30s}
+
+x-cassandra-env: &cassandra-env
+  CASSANDRA_CLUSTER_NAME: warehouse
+  CASSANDRA_SEEDS: cassandra-1
+  CASSANDRA_DC: dc1
+  CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+  MAX_HEAP_SIZE: 512M
+  HEAP_NEWSIZE: 128M
+  JVM_EXTRA_OPTS: -Dcassandra.skip_wait_for_gossip_to_settle=0
+
+services:
+  kafka:
+    image: apache/kafka:4.3.2
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms384m -Xmx384m
+    healthcheck: {test: /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null, interval: 5s, timeout: 20s, retries: 30}
+
+  kafka-init:
+    image: apache/kafka:4.3.2
+    command:
+      - sh
+      - -c
+      - |
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic warehouse-events --partitions 3
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic warehouse-events-dlq --partitions 1
+    depends_on: {kafka: {condition: service_healthy}}
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:8.4.1
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:9092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+    ports: ["${SCHEMA_REGISTRY_PORT:-8081}:8081"]
+    healthcheck: {test: python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8081/subjects')", interval: 3s, retries: 30}
+    depends_on: {kafka-init: {condition: service_completed_successfully}}
+
+  # ноды стартуют по очереди: Cassandra не дает двум нодам входить в кластер одновременно
+  cassandra-1:
+    <<: *cassandra
+    container_name: cassandra-1
+    environment: *cassandra-env
+
+  cassandra-2:
+    <<: *cassandra
+    container_name: cassandra-2
+    environment: *cassandra-env
+    depends_on: {cassandra-1: {condition: service_healthy}}
+
+  cassandra-3:
+    <<: *cassandra
+    container_name: cassandra-3
+    environment: *cassandra-env
+    depends_on: {cassandra-2: {condition: service_healthy}}
+
+  cassandra-migrate:
+    image: cassandra:5.0.9
+    command: [sh, -c, 'for f in /migrations/*.cql; do echo "apply $$f" && cqlsh cassandra-1 -f "$$f" || exit 1; done']
+    volumes: [./cassandra/migrations:/migrations:ro]
+    depends_on: {cassandra-3: {condition: service_healthy}}
+
+  wms:
+    build: {context: ., args: {SERVICE: wms}}
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+    ports: ["${WMS_PORT:-8010}:8000"]
+    healthcheck: {test: python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/openapi.json')", interval: 3s, retries: 30}
+    depends_on: {schema-registry: {condition: service_healthy}}
+
+  consumer:
+    build: {context: ., args: {SERVICE: consumer}}
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      SCHEMA_REGISTRY_URL: http://schema-registry:8081
+      CASSANDRA_HOSTS: cassandra-1,cassandra-2,cassandra-3
+    ports: ["${CONSUMER_PORT:-8020}:8000"]
+    restart: unless-stopped
+    healthcheck: {test: python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')", interval: 3s, retries: 30}
+    depends_on:
+      schema-registry: {condition: service_healthy}
+      cassandra-migrate: {condition: service_completed_successfully}
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
+
+  grafana:
+    image: grafana/grafana-oss:13.0.2
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/warehouse.json
+    volumes:
+      - ./grafana/datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/warehouse.yml:ro
+      - ./grafana/warehouse.json:/var/lib/grafana/dashboards/warehouse.json:ro
+    ports: ["${GRAFANA_PORT:-3000}:3000"]
+
+  test:
+    build: {context: ., args: {SERVICE: tests}}
+    command: python test_e2e.py
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      CASSANDRA_HOSTS: cassandra-1,cassandra-2,cassandra-3
+    profiles: [test]
+    depends_on:
+      wms: {condition: service_healthy}
+      consumer: {condition: service_healthy}

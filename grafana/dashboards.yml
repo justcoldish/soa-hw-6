@@ -1,0 +1,4 @@
+apiVersion: 1
+providers:
+  - name: warehouse
+    options: {path: /var/lib/grafana/dashboards}
